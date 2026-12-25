@@ -1,0 +1,78 @@
+name: Build Moodm iOS Nativo (.ipa)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Swift WKWebView IPA (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          ls -d /Applications/Xcode* || true
+          xcodebuild -version
+          swift --version
+          uname -m
+
+      - name: Build Moodm Release (iphoneos arm64)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Moodm.xcodeproj \
+            -target Moodm \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            SYMROOT="$PWD/out" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            clean build
+
+      - name: Configure Info.plist, ad-hoc sign for Sideloadly, and package .ipa
+        run: |
+          set -e
+          rm -rf Payload Moodm-Nativo.ipa
+          mkdir -p Payload
+          cp -a out/Release-iphoneos/Moodm.app Payload/Moodm.app
+
+          # Enable background audio playback so music continues when locked
+          PLIST="Payload/Moodm.app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST" 2>/dev/null || true
+
+          # Remove extended attributes & stray metadata
+          find Payload/Moodm.app -name '.DS_Store' -delete
+          xattr -cr Payload/Moodm.app
+
+          # Ensure valid LC_CODE_SIGNATURE slot for Sideloadly / AltStore re-signing
+          codesign --force --sign - --timestamp=none Payload/Moodm.app
+          codesign --verify --deep --strict --verbose=2 Payload/Moodm.app
+
+          zip -ry Moodm-Nativo.ipa Payload
+          ls -lh Moodm-Nativo.ipa
+          shasum -a 256 Moodm-Nativo.ipa
+
+      - name: Upload Moodm-Nativo.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moodm-Nativo-ipa
+          path: Moodm-Nativo.ipa
+          if-no-files-found: error
+          retention-days: 30
