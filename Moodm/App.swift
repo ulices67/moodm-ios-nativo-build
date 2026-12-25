@@ -190,6 +190,14 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, UIScrollViewDeleg
         case "setToken":
             Keychain.set(b["value"] as? String ?? "")
             replyHandler(true, nil)
+        case "readCache":
+            let key = (b["key"] as? String ?? "default").replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+            replyHandler(NativeCache.read(key: key) ?? "", nil)
+        case "writeCache":
+            let key = (b["key"] as? String ?? "default").replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+            let value = b["value"] as? String ?? ""
+            NativeCache.write(key: key, value: value)
+            replyHandler(true, nil)
         case "oauthGoogle":
             let apiBase = (b["apiBase"] as? String) ?? "https://moodm-accounts.societext.workers.dev"
             DispatchQueue.main.async { [weak self] in
@@ -248,5 +256,28 @@ enum Keychain {
         var q = base
         q[kSecValueData as String] = Data(v.utf8)
         SecItemAdd(q as CFDictionary, nil)
+    }
+}
+
+/// Caché local en disco para la biblioteca sincronizada desde Cloudflare D1 (sin el límite de 5 MB de localStorage).
+enum NativeCache {
+    static func fileURL(key: String) -> URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Moodm", isDirectory: true) else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("cache-\(key).json")
+    }
+    static func read(key: String) -> String? {
+        guard let url = fileURL(key: key),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+    static func write(key: String, value: String) {
+        guard let url = fileURL(key: key) else { return }
+        if value.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        try? Data(value.utf8).write(to: url, options: .atomic)
     }
 }

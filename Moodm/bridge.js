@@ -37,13 +37,39 @@
   async function saveTokenAndFetchUser(token, fallbackUser) {
     if (!token) return fallbackUser || null;
     await native({ op: "setToken", value: token });
-    if (fallbackUser?.id) return fallbackUser;
-    const sess = await call("/api/auth/get-session", { token });
-    return sess.ok && sess.data?.user?.id ? sess.data.user : fallbackUser || null;
+    let resolved = fallbackUser || null;
+    if (!resolved?.id) {
+      const sess = await call("/api/auth/get-session", { token });
+      resolved = sess.ok && sess.data?.user?.id ? sess.data.user : fallbackUser || null;
+    }
+    if (resolved?.id) {
+      void loadNativeCache(String(resolved.id)).then(() => syncLibraryFromCloud(true));
+    }
+    return resolved;
   }
 
-  // Clean local iOS agent stub so Home/Library/Player never display desktop-only error banners
-  const IOS_LIB_REV = "ios-local-v1";
+  // ============================================================================
+  // SHARED CLOUDFLARE D1 DATABASE & LIVE SYNC (Windows <-> iPhone)
+  // Exact same database: moodm-accounts-20260924 via moodm-accounts worker
+  // ============================================================================
+  const syncState = {
+    userId: "",
+    revision: "",
+    sessions: [],
+    favorites: [],
+    playlists: [],
+    nowPlaying: null,
+    lastCheckAt: 0,
+    lastSyncAt: 0,
+    loadedFromCache: false,
+    syncing: false,
+    inFlight: null,
+    playlistPushTimer: 0,
+    applyingRemotePlaylists: false,
+  };
+
+  const cacheKeyFor = (userId) => "lib_v1_" + String(userId || "anon").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+
   const readLocalFavs = () => {
     try {
       const keys = Object.keys(localStorage).filter((k) => k.startsWith("moodm_user_favorites"));
@@ -57,44 +83,325 @@
       return [];
     }
   };
-  const writeLocalFavs = (list) => {
+
+  const writeLocalFavs = (list, userId) => {
     try {
-      localStorage.setItem("moodm_user_favorites", JSON.stringify(list));
+      const json = JSON.stringify(list);
+      localStorage.setItem("moodm_user_favorites", json);
+      if (userId) localStorage.setItem("moodm_user_favorites_" + userId, json);
     } catch {}
   };
-  const idleSnapshot = () => ({
-    Tracking: false,
-    Status: "Idle",
-    Playback: "Stopped",
-    Current: null,
-    Observed: null,
-    History: [],
-    TotalListenedMs: 0,
-  });
+
+  const origSetItem = Storage.prototype.setItem;
+  const rawSetLocal = (k, v) => {
+    try { origSetItem.call(localStorage, k, v); } catch {}
+  };
+
+  function applyRemotePlaylists(playlists, userId) {
+    if (!userId || !Array.isArray(playlists)) return;
+    syncState.applyingRemotePlaylists = true;
+    try {
+      rawSetLocal(`moodm:collections:v1:${userId}`, JSON.stringify(playlists));
+      window.dispatchEvent(new CustomEvent("moodm:collections-updated", { detail: { owner: userId } }));
+    } catch {} finally {
+      syncState.applyingRemotePlaylists = false;
+    }
+  }
+
+  // Intercept playlist mutations on iPhone and push them straight to D1
+  Storage.prototype.setItem = function (key, value) {
+    origSetItem.call(this, key, value);
+    if (
+      this === localStorage &&
+      !syncState.applyingRemotePlaylists &&
+      typeof key === "string" &&
+      key.startsWith("moodm:collections:v1:") &&
+      syncState.userId
+    ) {
+      if (syncState.playlistPushTimer) clearTimeout(syncState.playlistPushTimer);
+      syncState.playlistPushTimer = setTimeout(() => {
+        void pushPlaylistsToCloud(key);
+      }, 900);
+    }
+  };
+
+  async function pushPlaylistsToCloud(storageKey) {
+    try {
+      const token = await native({ op: "getToken" });
+      if (!token) return;
+      const raw = localStorage.getItem(storageKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) return;
+      const prevIds = new Set((syncState.playlists || []).map((p) => p?.id).filter(Boolean));
+      const nextIds = new Set(parsed.map((p) => p?.id).filter(Boolean));
+      const deletedIds = Array.from(prevIds).filter((id) => !nextIds.has(id));
+      const r = await call("/v1/library/playlists", {
+        method: "PUT",
+        token,
+        body: { playlists: parsed, deletedIds },
+      });
+      if (r.ok) {
+        syncState.playlists = parsed;
+        if (r.data?.revision) syncState.revision = String(r.data.revision);
+        void persistNativeCache();
+      }
+    } catch {}
+  }
+
+  async function loadNativeCache(userId) {
+    if (!userId) return false;
+    if (syncState.userId === userId && syncState.loadedFromCache) return true;
+    try {
+      const raw = await native({ op: "readCache", key: cacheKeyFor(userId) });
+      if (raw && typeof raw === "string") {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.userId === userId) {
+          syncState.userId = userId;
+          syncState.revision = String(parsed.revision || "");
+          syncState.sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+          syncState.favorites = Array.isArray(parsed.favorites) ? parsed.favorites : [];
+          syncState.playlists = Array.isArray(parsed.playlists) ? parsed.playlists : [];
+          syncState.lastSyncAt = Number(parsed.lastSyncAt || 0);
+          syncState.loadedFromCache = true;
+          if (syncState.favorites.length) writeLocalFavs(syncState.favorites, userId);
+          if (syncState.playlists.length) applyRemotePlaylists(syncState.playlists, userId);
+          window.dispatchEvent(new Event("library:changed"));
+          return true;
+        }
+      }
+    } catch {}
+    syncState.userId = userId;
+    syncState.loadedFromCache = true;
+    return false;
+  }
+
+  async function persistNativeCache() {
+    if (!syncState.userId) return;
+    try {
+      await native({
+        op: "writeCache",
+        key: cacheKeyFor(syncState.userId),
+        value: JSON.stringify({
+          userId: syncState.userId,
+          revision: syncState.revision,
+          sessions: syncState.sessions,
+          favorites: syncState.favorites,
+          playlists: syncState.playlists,
+          lastSyncAt: syncState.lastSyncAt,
+        }),
+      });
+    } catch {}
+  }
+
+  async function resetSyncForLogout() {
+    syncState.userId = "";
+    syncState.revision = "";
+    syncState.sessions = [];
+    syncState.favorites = [];
+    syncState.playlists = [];
+    syncState.nowPlaying = null;
+    syncState.lastCheckAt = 0;
+    syncState.loadedFromCache = false;
+  }
+
+  async function syncLibraryFromCloud(force = false) {
+    if (syncState.inFlight) return syncState.inFlight;
+    const now = Date.now();
+    if (!force && now - syncState.lastCheckAt < 20_000) return;
+
+    syncState.inFlight = (async () => {
+      syncState.syncing = true;
+      syncState.lastCheckAt = Date.now();
+      try {
+        const token = await native({ op: "getToken" });
+        if (!token) return;
+
+        // Ensure we know who is logged in
+        if (!syncState.userId) {
+          const sess = await call("/api/auth/get-session", { token });
+          const uid = sess.ok ? String(sess.data?.user?.id || "") : "";
+          if (!uid) return;
+          await loadNativeCache(uid);
+        }
+
+        const st = await call("/v1/library/state", { token });
+        if (!st.ok || !st.data?.ok) return;
+
+        syncState.nowPlaying = st.data.nowPlaying || null;
+        const remoteRev = String(st.data.revision || "0");
+        const uid = String(st.data.userId || syncState.userId);
+        if (uid && uid !== syncState.userId) {
+          await loadNativeCache(uid);
+        }
+
+        const needPull =
+          force ||
+          !syncState.revision ||
+          syncState.revision !== remoteRev ||
+          (Number(st.data.sessionCount || 0) > 0 && syncState.sessions.length === 0);
+
+        if (!needPull) return;
+
+        // Download all consolidated sessions from D1 in parallel pages
+        const allSessions = [];
+        let offset = 0;
+        const limit = 4000;
+        let hasMore = true;
+        let guard = 0;
+        while (hasMore && guard < 20) {
+          guard++;
+          const page = await call(`/v1/library/sessions?limit=${limit}&offset=${offset}`, { token });
+          if (!page.ok || !Array.isArray(page.data?.Sessions)) break;
+          allSessions.push(...page.data.Sessions);
+          hasMore = Boolean(page.data.hasMore) && page.data.nextOffset != null;
+          offset = page.data.nextOffset ?? offset + page.data.Sessions.length;
+        }
+
+        const [favRes, plRes] = await Promise.all([
+          call("/v1/library/favorites", { token }),
+          call("/v1/library/playlists", { token }),
+        ]);
+
+        if (allSessions.length > 0 || Number(st.data.sessionCount || 0) === 0) {
+          syncState.sessions = allSessions;
+        }
+        if (favRes.ok && Array.isArray(favRes.data?.Favorites)) {
+          syncState.favorites = favRes.data.Favorites.map(String);
+          writeLocalFavs(syncState.favorites, uid);
+        }
+        if (plRes.ok && Array.isArray(plRes.data?.Playlists)) {
+          syncState.playlists = plRes.data.Playlists;
+          applyRemotePlaylists(syncState.playlists, uid);
+        }
+
+        syncState.revision = remoteRev;
+        syncState.lastSyncAt = Date.now();
+        await persistNativeCache();
+        window.dispatchEvent(new Event("library:changed"));
+      } catch {} finally {
+        syncState.syncing = false;
+        syncState.inFlight = null;
+      }
+    })();
+
+    return syncState.inFlight;
+  }
+
+  function snapshotFromNowPlaying() {
+    const np = syncState.nowPlaying;
+    if (np && np.Title) {
+      return {
+        Tracking: Boolean(np.Tracking ?? true),
+        Status: np.Playback === "Playing" ? "Playing" : "Paused",
+        Playback: np.Playback === "Playing" ? "Playing" : "Paused",
+        Current: np.Current || null,
+        Observed: {
+          TrackId: String(np.TrackId || ""),
+          Title: String(np.Title || ""),
+          Artist: String(np.Artist || ""),
+          Album: String(np.Album || ""),
+          Source: String(np.Source || "Windows"),
+          DurationMs: Number(np.DurationMs || 0),
+          PositionMs: Number(np.PositionMs || 0),
+          Utc: String(np.Utc || new Date().toISOString()),
+        },
+        History: [],
+        TotalListenedMs: 0,
+      };
+    }
+    return {
+      Tracking: false,
+      Status: "Synced",
+      Playback: "Stopped",
+      Current: null,
+      Observed: null,
+      History: [],
+      TotalListenedMs: 0,
+    };
+  }
 
   async function iosAgent(cmd) {
     const c = String(cmd || "");
     if (c === "status" || c === "pause-tracking" || c === "resume-tracking") {
-      return idleSnapshot();
+      // Opportunistic lightweight cloud state check (throttled every 20s)
+      if (Date.now() - syncState.lastCheckAt >= 20_000) {
+        void syncLibraryFromCloud(false);
+      }
+      return snapshotFromNowPlaying();
     }
     if (c === "library") {
-      return { Sessions: [], Favorites: readLocalFavs(), revision: IOS_LIB_REV };
+      if (!syncState.loadedFromCache) {
+        const token = await native({ op: "getToken" });
+        if (token) await syncLibraryFromCloud(true);
+      } else {
+        void syncLibraryFromCloud(false);
+      }
+      const favs = syncState.favorites.length > 0 ? syncState.favorites : readLocalFavs();
+      return {
+        Sessions: syncState.sessions,
+        Favorites: favs,
+        revision: syncState.revision || "d1-0",
+      };
     }
     if (c === "library:check") {
-      return { unchanged: true, revision: IOS_LIB_REV };
+      if (Date.now() - syncState.lastCheckAt >= 20_000) {
+        void syncLibraryFromCloud(false);
+      }
+      return {
+        unchanged: true,
+        revision: syncState.revision || "d1-0",
+      };
     }
     if (c.startsWith("favorite:")) {
       const id = c.slice("favorite:".length).trim();
-      const favs = new Set(readLocalFavs());
+      const favs = new Set(syncState.favorites.length ? syncState.favorites : readLocalFavs());
       if (id) {
         if (favs.has(id)) favs.delete(id);
         else favs.add(id);
       }
       const next = Array.from(favs);
-      writeLocalFavs(next);
+      syncState.favorites = next;
+      writeLocalFavs(next, syncState.userId);
+      void (async () => {
+        try {
+          const token = await native({ op: "getToken" });
+          if (!token || !id) return;
+          const r = await call("/v1/library/favorites/toggle", {
+            method: "POST",
+            token,
+            body: { trackId: id },
+          });
+          if (r.ok && Array.isArray(r.data?.Favorites)) {
+            syncState.favorites = r.data.Favorites.map(String);
+            if (r.data.revision) syncState.revision = String(r.data.revision);
+            writeLocalFavs(syncState.favorites, syncState.userId);
+            void persistNativeCache();
+          }
+        } catch {}
+      })();
       return { Favorites: next };
     }
     if (c.startsWith("exclude:")) {
+      const id = c.slice("exclude:".length).trim();
+      if (id) {
+        syncState.sessions = syncState.sessions.map((s) => (s.Id === id ? { ...s, Excluded: true } : s));
+        void persistNativeCache();
+        void (async () => {
+          try {
+            const token = await native({ op: "getToken" });
+            if (!token) return;
+            const r = await call("/v1/library/sessions/exclude", {
+              method: "POST",
+              token,
+              body: { id, excluded: true },
+            });
+            if (r.ok && r.data?.revision) {
+              syncState.revision = String(r.data.revision);
+              void persistNativeCache();
+            }
+          } catch {}
+        })();
+      }
       return { ok: true };
     }
     if (c.startsWith("volume:get:")) {
@@ -112,6 +419,12 @@
     return null;
   }
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      void syncLibraryFromCloud(false);
+    }
+  });
+
   async function account(n) {
     let token = await native({ op: "getToken" });
     const a = n?.action;
@@ -127,7 +440,13 @@
       if (a === "session") {
         if (!token) return { ok: true, status: 200, user: null };
         const r = await call("/api/auth/get-session", { token });
-        if (r.status === 401) await native({ op: "setToken", value: "" });
+        if (r.status === 401) {
+          await native({ op: "setToken", value: "" });
+          void resetSyncForLogout();
+        } else if (r.ok && r.data?.user?.id) {
+          const uid = String(r.data.user.id);
+          void loadNativeCache(uid).then(() => syncLibraryFromCloud(false));
+        }
         return r.ok || r.status === 401
           ? { ok: true, status: 200, user: r.data?.user || null }
           : reply(r);
@@ -220,6 +539,7 @@
 
       if (a === "logout") {
         await native({ op: "setToken", value: "" });
+        void resetSyncForLogout();
         if (token) await call("/api/auth/sign-out", { method: "POST", body: {}, token });
         return { ok: true, status: 200, user: null };
       }
